@@ -1163,26 +1163,51 @@ fn inbox_delivery_events_in_snapshot(
         ))
     })?;
 
-    let range_rows = conn
-        .query_sync(
-            // The retained range is useful page metadata, but cannot prove
-            // loss: gaps in global seq usually belong to other recipients.
-            "SELECT MIN(seq) AS oldest_cursor \
-             FROM inbox_delivery_events WHERE project_id = ? \
-               AND (agent_id = ? OR (agent_id IS NULL AND kind = 'project'))",
-            &[Value::BigInt(project_id), Value::BigInt(agent_id)],
-        )
-        .map_err(|error| InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string())))?;
-    let oldest_available_cursor = range_rows
-        .first()
-        .map(|row| {
-            row.get_named::<Option<i64>>("oldest_cursor")
-                .map_err(|error| {
+    // The retained range is useful page metadata, but cannot prove loss: gaps
+    // in global seq usually belong to other recipients. It is the oldest of
+    // the agent's direct events and the project's shared events. One MIN over
+    // `agent_id = ? OR agent_id IS NULL` reads every event row in FrankenSQLite
+    // (about 9 ms at 24k events); the two halves below are index reads, and
+    // the shared MIN runs only for a project that has a shared event at all.
+    let first_seq = |sql: &str, params: &[Value], column: &str| {
+        conn.query_sync(sql, params)
+            .map_err(|error| InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string())))?
+            .first()
+            .map(|row| {
+                row.get_named::<Option<i64>>(column).map_err(|error| {
                     InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
                 })
-        })
-        .transpose()?
-        .flatten();
+            })
+            .transpose()
+            .map(Option::flatten)
+    };
+    let oldest_direct = first_seq(
+        "SELECT seq FROM inbox_delivery_events WHERE agent_id = ? AND project_id = ? \
+         ORDER BY seq ASC LIMIT 1",
+        &[Value::BigInt(agent_id), Value::BigInt(project_id)],
+        "seq",
+    )?;
+    let project_has_shared_event = first_seq(
+        "SELECT seq FROM inbox_delivery_events \
+         WHERE agent_id IS NULL AND seq > 0 AND project_id = ? AND kind = 'project' LIMIT 1",
+        &[Value::BigInt(project_id)],
+        "seq",
+    )?
+    .is_some();
+    let oldest_shared = if project_has_shared_event {
+        first_seq(
+            "SELECT MIN(seq) AS oldest_cursor FROM inbox_delivery_events \
+             WHERE agent_id IS NULL AND project_id = ? AND kind = 'project'",
+            &[Value::BigInt(project_id)],
+            "oldest_cursor",
+        )?
+    } else {
+        None
+    };
+    let oldest_available_cursor = match (oldest_direct, oldest_shared) {
+        (Some(direct), Some(shared)) => Some(direct.min(shared)),
+        (direct, shared) => direct.or(shared),
+    };
     let state_rows = conn
         .query_sync(
             "SELECT COALESCE(MAX(tail_seq), 0) AS tail_cursor, \
@@ -1240,8 +1265,29 @@ fn inbox_delivery_events_in_snapshot(
     }
 
     let cursor = after.unwrap_or(0);
-    let mut rows = conn
-        .query_sync(
+    // A monitor polls far more often than mail arrives, so most pages are
+    // empty. FrankenSQLite answers a join by loading every row of each joined
+    // table (all of `messages`, with bodies) before it filters, about 110 ms
+    // per join on a 24k-message mailbox, while these single-table probes are
+    // served from `idx_inbox_delivery_events_agent_seq` in well under 10 ms.
+    // Each join therefore runs only when its probe finds an event after the
+    // cursor; both probes and joins read the same snapshot, so a page is
+    // exactly what the joins alone would return.
+    let has_event_after = |sql: &str, params: &[Value]| {
+        conn.query_sync(sql, params)
+            .map(|rows| !rows.is_empty())
+            .map_err(|error| InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string())))
+    };
+    let mut rows = if has_event_after(
+        "SELECT seq FROM inbox_delivery_events \
+         WHERE agent_id = ? AND seq > ? AND project_id = ? LIMIT 1",
+        &[
+            Value::BigInt(agent_id),
+            Value::BigInt(cursor),
+            Value::BigInt(project_id),
+        ],
+    )? {
+        conn.query_sync(
             "SELECT e.seq, e.message_id, e.kind, e.delivered_ts, m.subject, \
                     COALESCE(sender.name, ?) AS sender_name, m.importance, m.ack_required, \
                     sender.display_name AS sender_display_name, m.recipients_json \
@@ -1258,34 +1304,56 @@ fn inbox_delivery_events_in_snapshot(
                 Value::BigInt(limit_i64),
             ],
         )
-        .map_err(|error| InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string())))?;
+        .map_err(|error| InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string())))?
+    } else {
+        Vec::new()
+    };
+    // The shared join still runs whenever a shared-mailbox table is missing,
+    // so its absent-schema check keeps failing closed exactly as before.
+    let shared_tables_present = conn
+        .query_sync(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name COLLATE NOCASE \
+             IN ('project_mailbox_deliveries', 'project_mailbox_receipts')",
+            &[],
+        )
+        .map_err(|error| InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string())))?
+        .len()
+        == 2;
+    let run_shared_join = !shared_tables_present
+        || has_event_after(
+            "SELECT seq FROM inbox_delivery_events \
+             WHERE project_id = ? AND agent_id IS NULL AND kind = 'project' AND seq > ? LIMIT 1",
+            &[Value::BigInt(project_id), Value::BigInt(cursor)],
+        )?;
     // GH#282: this agent's view of the project's shared-mailbox deliveries.
-    match conn.query_sync(
-        &crate::project_mailbox::visible_events_sql(),
-        &[
-            Value::Text(UNKNOWN_SENDER_DISPLAY.to_string()),
-            Value::BigInt(agent_id),
-            Value::BigInt(project_id),
-            Value::BigInt(cursor),
-            Value::BigInt(limit_i64),
-        ],
-    ) {
-        Ok(shared) => rows.extend(shared),
-        Err(error)
-            if crate::project_mailbox::is_missing_project_mailbox_table_error(
-                &error.to_string(),
-            ) =>
-        {
-            // Use the same global schema authority as snapshot inboxes and
-            // receipt writers. A partial page must never let a monitor advance
-            // its cursor past shared delivery history whose tables are gone.
-            crate::project_mailbox::allow_absent_shared_schema(conn, &error.to_string())
-                .map_err(InboxDeliveryEventError::Database)?;
-        }
-        Err(error) => {
-            return Err(InboxDeliveryEventError::Database(DbError::Sqlite(
-                error.to_string(),
-            )));
+    if run_shared_join {
+        match conn.query_sync(
+            &crate::project_mailbox::visible_events_sql(),
+            &[
+                Value::Text(UNKNOWN_SENDER_DISPLAY.to_string()),
+                Value::BigInt(agent_id),
+                Value::BigInt(project_id),
+                Value::BigInt(cursor),
+                Value::BigInt(limit_i64),
+            ],
+        ) {
+            Ok(shared) => rows.extend(shared),
+            Err(error)
+                if crate::project_mailbox::is_missing_project_mailbox_table_error(
+                    &error.to_string(),
+                ) =>
+            {
+                // Use the same global schema authority as snapshot inboxes and
+                // receipt writers. A partial page must never let a monitor advance
+                // its cursor past shared delivery history whose tables are gone.
+                crate::project_mailbox::allow_absent_shared_schema(conn, &error.to_string())
+                    .map_err(InboxDeliveryEventError::Database)?;
+            }
+            Err(error) => {
+                return Err(InboxDeliveryEventError::Database(DbError::Sqlite(
+                    error.to_string(),
+                )));
+            }
         }
     }
 

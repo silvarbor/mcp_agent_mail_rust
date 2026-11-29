@@ -519,8 +519,33 @@ pub fn compute_project_slug(human_key: &str) -> String {
         return slugify(human_key);
     }
 
-    let repo_root = git_cmd(&target_path, &["rev-parse", "--show-toplevel"]);
+    // The server derives a slug for every tool call (domain-event context),
+    // and each derivation below spawns two or three `git` processes. Reuse a
+    // result for the same window `resolve_project_identity` caches its own.
     let remote_name = config.project_identity_remote.as_str();
+    let cache_key = format!("{}\u{0}{remote_name}\u{0}{human_key}", mode_to_str(mode));
+    let cache = SLUG_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((slug, ts)) = guard.get(&cache_key)
+        && ts.elapsed() < IDENTITY_CACHE_TTL
+    {
+        return slug.clone();
+    }
+    let slug = compute_project_slug_from_git(human_key, &target_path, mode, remote_name);
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|_, (_, ts)| ts.elapsed() < IDENTITY_CACHE_TTL);
+        guard.insert(cache_key, (slug.clone(), Instant::now()));
+    }
+    slug
+}
+
+fn compute_project_slug_from_git(
+    human_key: &str,
+    target_path: &Path,
+    mode: ProjectIdentityMode,
+    remote_name: &str,
+) -> String {
+    let repo_root = git_cmd(target_path, &["rev-parse", "--show-toplevel"]);
     let remote_url = repo_root
         .as_ref()
         .and_then(|root| git_cmd(Path::new(root), &["remote", "get-url", remote_name]))
@@ -582,6 +607,13 @@ static IDENTITY_CACHE: std::sync::OnceLock<
     Mutex<std::collections::HashMap<String, (ProjectIdentity, Instant)>>,
 > = std::sync::OnceLock::new();
 
+static SLUG_CACHE: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<String, (String, Instant)>>,
+> = std::sync::OnceLock::new();
+
+/// How long a resolved identity or git-derived slug is reused.
+const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(5);
+
 fn fallback_identity(
     _human_key: &str,
     target_str: &str,
@@ -613,7 +645,7 @@ pub fn resolve_project_identity(human_key: &str) -> ProjectIdentity {
     let cache = IDENTITY_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some((ident, ts)) = guard.get(&target_str)
-        && ts.elapsed() < Duration::from_secs(5)
+        && ts.elapsed() < IDENTITY_CACHE_TTL
     {
         return ident.clone();
     }
