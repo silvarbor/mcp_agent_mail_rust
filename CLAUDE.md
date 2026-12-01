@@ -33,6 +33,6 @@ Every session and the live service share one volume, `/System/Volumes/Data`. You
 - Before a build, a seed, a copy or a test run, estimate what it writes and check `df -h /System/Volumes/Data`. Start it only when at least 50 GB stay free after it.
 - Keep a test store small: a few hundred messages, and extrapolate from there. An archive takes about 0.7 MB of Git data for each message to 20 recipients.
 - When you no longer need them, remove the test stores, scratch copies and build outputs your session created. For these files this departs from RULE NUMBER 1 of `AGENTS.md`.
-- The shared target holds every session's build outputs. Run `cargo clean` against it only while no other session builds into it, and check `ps` for a running `cargo` or `rustc` first.
 - Remove them for good. The Trash sits on the same volume and frees nothing.
+- The shared target holds every session's build outputs. Run `cargo clean` against it only while no other session builds into it, and check `ps` for a running `cargo` or `rustc` first.
 - Remove nothing another session or the Operator created.
