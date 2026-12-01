@@ -26,7 +26,7 @@ Run the tests of the crates the change touches with `cargo nextest run`. The ful
 `MERGE_READINESS` requires, on the pull request's current head:
 
 - every job of `.github/workflows/fork-ci.yml` terminal-green, the jobs started only by hand excepted;
-- a converged review by the `product-tree:changes-reviewer` agent;
+- a converged review by the `product-tree:changes-reviewer` agent.
 
 ## Merge command
 
