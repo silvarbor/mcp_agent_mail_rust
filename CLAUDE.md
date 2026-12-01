@@ -31,5 +31,6 @@ This checkout is the Silvarbor fork of MCP Agent Mail, `silvarbor/mcp_agent_mail
 Every session and the live service share one volume, `/System/Volumes/Data`. You manage its space yourself.
 
 - Before a build, a seed, a copy or a test run, estimate what it writes and check `df -h /System/Volumes/Data`.
+- The Trash stays on this volume; its space returns only when the Trash is emptied.
 - Keep a test store small: a few hundred messages, and extrapolate from there. An archive takes about 0.7 MB of Git data for each message to 20 recipients.
 - The shared target holds every session's build outputs.
