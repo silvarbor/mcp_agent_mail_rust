@@ -15,6 +15,7 @@ This checkout is the Silvarbor fork of MCP Agent Mail, `silvarbor/mcp_agent_mail
 
 - Changes for the fork live in `silvarbor/changes`, Product `agent-mail`, as `spx/local/changes.md` declares.
 - `spx/local/merging.md` declares how a change reaches `main`. A merge into `main` needs the Operator's yes.
+- Create the branch, commit and open the pull request without asking. Only the merge takes the Operator's yes.
 - Merge upstream in when one of its changes brings a benefit, as one fixed upstream commit, by the README procedure.
 - When you observe a problem, first read upstream's commits since the commit in `.github/fork-ci/upstream-base`. If upstream fixed it, take the fix by an upstream merge. If not, fix it in the fork and check it for an upstream report.
 - The live Agent Mail service on `127.0.0.1:8765` changes only on the Operator's yes. A test instance gets its own port, storage root, database and an empty configuration directory.
