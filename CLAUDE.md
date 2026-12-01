@@ -7,17 +7,17 @@ This checkout is the Silvarbor fork of MCP Agent Mail, `silvarbor/mcp_agent_mail
 ## Repositories
 
 - Pass `--repo silvarbor/mcp_agent_mail_rust` to every `gh` command. Without it, `gh` targets upstream.
-- Upstream, `Dicklesworthstone/mcp_agent_mail_rust`, merges no outside pull requests. Report a fix to upstream as an issue through `contribute:open-upstream-issue`, and only on the Operator's yes naming that repository.
+- Upstream, `Dicklesworthstone/mcp_agent_mail_rust`, merges no outside pull requests. Report a fix to upstream as an issue through `contribute:open-upstream-issue`.
 - The fork has one long-lived branch, `main`, and no `master`. Skip `git push origin main:master`.
 - ACFS checksums, crates.io publishing and upstream releases belong to upstream. Skip them.
 
 ## Changes, merges and deployments
 
 - Changes for the fork live in `silvarbor/changes`, Product `agent-mail`, as `spx/local/changes.md` declares.
-- `spx/local/merging.md` declares how a change reaches `main`. A merge into `main` needs the Operator's yes.
+- `spx/local/merging.md` declares how a change reaches `main`.
 - Merge upstream in when one of its changes brings a benefit, as one fixed upstream commit, by the README procedure.
 - When you observe a problem, first read upstream's commits since the commit in `.github/fork-ci/upstream-base`. If upstream fixed it, take the fix by an upstream merge. If not, fix it in the fork and check it for an upstream report.
-- The live Agent Mail service on `127.0.0.1:8765` changes only on the Operator's yes. A test instance gets its own port, storage root, database and an empty configuration directory.
+- The live Agent Mail service on `127.0.0.1:8765` serves every Position. A test instance gets its own port, storage root, database and an empty configuration directory.
 
 ## Builds on this host
 

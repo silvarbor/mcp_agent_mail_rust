@@ -96,7 +96,6 @@ After an update from upstream:
 Publish from a clean, qualified commit with a fork-specific tag. Record the full
 commit ID, tag, dependency lockfile, binary hashes and validation results in the
 installation manifest. Verify installed binary hashes against that manifest.
-Retain rollback material for at most eight hours under the operator's policy.
 
 <div align="center">
   <img src="docs/assets/am_illustration.webp" alt="MCP Agent Mail - A mail-like coordination layer for AI coding agents">
