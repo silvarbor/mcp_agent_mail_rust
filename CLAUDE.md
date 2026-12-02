@@ -117,7 +117,14 @@ Merge upstream in when one of its changes brings a benefit, as one fixed upstrea
 - Upstream, `Dicklesworthstone/mcp_agent_mail_rust`, merges no outside pull requests. A fix reaches upstream as an issue through `contribute:open-upstream-issue`.
 - ACFS checksums, crates.io publishing and upstream releases belong to upstream.
 - The live Agent Mail service on `127.0.0.1:8765` serves every Position. A test instance gets its own port, storage root, database and an empty configuration directory.
-- Every session and the live service share one volume, `/System/Volumes/Data`. Before a build, a seed, a copy or a test run, estimate what it writes and check `df -h /System/Volumes/Data`.
-- The Trash stays on this volume; its space returns only when the Trash is emptied.
+
+### Disk space
+
+Every session and the live service share one volume, `/System/Volumes/Data`.
+
+- Before a build, a seed, a copy or a test run, estimate what it writes and check `df -h /System/Volumes/Data`. Start it only when at least 50 GB stay free after it.
 - Keep a test store small: a few hundred messages, and extrapolate from there. An archive takes about 0.7 MB of Git data for each message to 20 recipients.
-- The shared target holds every session's build outputs.
+- Remove your own test stores, scratch copies and build outputs only with `trash` (`/usr/bin/trash`), never with `rm`, `cargo clean` or any other permanent delete.
+- The Trash stays on this volume; its space returns only when the Trash is emptied.
+- The shared target holds every session's build outputs. Move a build output of it to the Trash only while no other session builds into it, and check `ps` for a running `cargo` or `rustc` first.
+- Remove nothing another session or the Operator created.
