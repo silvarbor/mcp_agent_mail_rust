@@ -354,9 +354,11 @@ fn maintenance_loop(config: &Config) {
     // Run once immediately after startup delay.
     PACK_REQUESTED.store(false, Ordering::Release);
     let git_dir = resolve_archive_git_dir(config);
+    let mut last_pass_succeeded = true;
     if let Some(ref dir) = git_dir {
         let report = run_maintenance(dir);
         log_report(&report, dir);
+        last_pass_succeeded = report.success;
     } else {
         warn!(
             "archive maintenance: could not locate archive .git directory; will retry next cycle"
@@ -365,7 +367,14 @@ fn maintenance_loop(config: &Config) {
     let mut last_pass = Instant::now();
 
     loop {
-        if !sleep_until_pass_due(interval, last_pass) {
+        // After a pass that failed, a requested pass waits out MIN_INTERVAL_SECS so
+        // a pile that packing cannot shrink never runs Git back to back.
+        let floor = if last_pass_succeeded {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(MIN_INTERVAL_SECS)
+        };
+        if !sleep_until_pass_due(interval, last_pass, floor) {
             info!("archive maintenance worker shutting down");
             return;
         }
@@ -387,15 +396,14 @@ fn maintenance_loop(config: &Config) {
         if let Some(ref dir) = git_dir {
             let report = run_maintenance(dir);
             log_report(&report, dir);
+            last_pass_succeeded = report.success;
         }
     }
 }
 
-/// Sleep until `interval` after `last_pass`, or until a commit requested a pass, keeping
-/// at least `MIN_INTERVAL_SECS` after the previous pass so a pile that packing
-/// cannot shrink never runs Git back to back. `false` means shutdown.
-fn sleep_until_pass_due(interval: Duration, last_pass: Instant) -> bool {
-    let floor = Duration::from_secs(MIN_INTERVAL_SECS);
+/// Sleep until `interval` after `last_pass`, or until a commit requested a pass
+/// at least `floor` after `last_pass`. `false` means shutdown.
+fn sleep_until_pass_due(interval: Duration, last_pass: Instant, floor: Duration) -> bool {
     loop {
         if SHUTDOWN.load(Ordering::Acquire) {
             return false;
@@ -2639,11 +2647,32 @@ mod tests {
             .checked_sub(Duration::from_secs(MIN_INTERVAL_SECS + 1))
             .expect("monotonic clock reaches back past the floor");
         let started = Instant::now();
-        assert!(sleep_until_pass_due(Duration::from_secs(3600), last_pass));
+        assert!(sleep_until_pass_due(
+            Duration::from_secs(3600),
+            last_pass,
+            Duration::from_secs(MIN_INTERVAL_SECS)
+        ));
         PACK_REQUESTED.store(false, Ordering::Release);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "a requested pass must not wait out the scheduled interval"
+        );
+    }
+
+    #[test]
+    fn requested_pass_after_a_successful_pass_waits_for_no_floor() {
+        SHUTDOWN.store(false, Ordering::Release);
+        PACK_REQUESTED.store(true, Ordering::Release);
+        let started = Instant::now();
+        assert!(sleep_until_pass_due(
+            Duration::from_secs(3600),
+            Instant::now(),
+            Duration::ZERO
+        ));
+        PACK_REQUESTED.store(false, Ordering::Release);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a request right after a successful pass must start the next pass at once"
         );
     }
 
