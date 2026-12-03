@@ -369,10 +369,21 @@ fn maintenance_loop(config: &Config) {
             info!("archive maintenance worker shutting down");
             return;
         }
-        PACK_REQUESTED.store(false, Ordering::Release);
+        let requested = PACK_REQUESTED.swap(false, Ordering::AcqRel);
+        let git_dir = resolve_archive_git_dir(config);
+        // A commit made while the previous pass ran can request a pass that
+        // pass already answered; skip it while the pile is back under the bound
+        // and the scheduled pass is not yet due.
+        if requested
+            && last_pass.elapsed() < interval
+            && !git_dir
+                .as_deref()
+                .is_some_and(|dir| loose_objects_need_pack(count_loose_objects(dir)))
+        {
+            continue;
+        }
         last_pass = Instant::now();
 
-        let git_dir = resolve_archive_git_dir(config);
         if let Some(ref dir) = git_dir {
             let report = run_maintenance(dir);
             log_report(&report, dir);
@@ -380,22 +391,23 @@ fn maintenance_loop(config: &Config) {
     }
 }
 
-/// Sleep until the scheduled pass is due or a commit requested one, keeping
+/// Sleep until `interval` after `last_pass`, or until a commit requested a pass, keeping
 /// at least `MIN_INTERVAL_SECS` after the previous pass so a pile that packing
 /// cannot shrink never runs Git back to back. `false` means shutdown.
 fn sleep_until_pass_due(interval: Duration, last_pass: Instant) -> bool {
     let floor = Duration::from_secs(MIN_INTERVAL_SECS);
-    let mut remaining = interval;
-    while !remaining.is_zero() {
+    loop {
         if SHUTDOWN.load(Ordering::Acquire) {
             return false;
         }
-        if PACK_REQUESTED.load(Ordering::Acquire) && last_pass.elapsed() >= floor {
+        let elapsed = last_pass.elapsed();
+        if elapsed >= interval {
             break;
         }
-        let chunk = remaining.min(Duration::from_secs(1));
-        std::thread::sleep(chunk);
-        remaining = remaining.saturating_sub(chunk);
+        if PACK_REQUESTED.load(Ordering::Acquire) && elapsed >= floor {
+            break;
+        }
+        std::thread::sleep(interval.saturating_sub(elapsed).min(Duration::from_secs(1)));
     }
     !SHUTDOWN.load(Ordering::Acquire)
 }
@@ -2586,6 +2598,37 @@ mod tests {
         assert!(!loose_objects_need_pack(Some(0)));
         assert!(!loose_objects_need_pack(Some(LOOSE_OBJECTS_CRITICAL_AT)));
         assert!(loose_objects_need_pack(Some(LOOSE_OBJECTS_CRITICAL_AT + 1)));
+    }
+
+    #[test]
+    fn archive_commit_requests_a_pass_only_above_the_critical_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = tmp.path().join(".git");
+        let fan_out = git_dir.join("objects").join("ab");
+        fs::create_dir_all(&fan_out).unwrap();
+        for index in 0..LOOSE_OBJECTS_CRITICAL_AT {
+            fs::write(fan_out.join(format!("{index:038x}")), b"").unwrap();
+        }
+        PACK_REQUESTED.store(false, Ordering::Release);
+
+        note_archive_commit(&git_dir);
+        assert!(
+            !PACK_REQUESTED.load(Ordering::Acquire),
+            "exactly {LOOSE_OBJECTS_CRITICAL_AT} loose objects must not request a pass"
+        );
+
+        fs::write(
+            fan_out.join(format!("{LOOSE_OBJECTS_CRITICAL_AT:038x}")),
+            b"",
+        )
+        .unwrap();
+        note_archive_commit(&git_dir);
+        let requested = PACK_REQUESTED.swap(false, Ordering::AcqRel);
+        assert!(
+            requested,
+            "{} loose objects must request a pass",
+            LOOSE_OBJECTS_CRITICAL_AT + 1
+        );
     }
 
     #[test]

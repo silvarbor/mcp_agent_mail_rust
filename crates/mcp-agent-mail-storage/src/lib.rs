@@ -20581,6 +20581,45 @@ mod tests {
         assert!(staged_temp_files(&reservation_dir).is_empty());
     }
 
+    static OBSERVED_COMMIT_GIT_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn record_observed_commit(git_dir: &Path) {
+        OBSERVED_COMMIT_GIT_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(git_dir.to_path_buf());
+    }
+
+    /// Every archive commit calls the registered observer with the archive's
+    /// Git directory, after the commit is durable.
+    #[test]
+    fn archive_commit_calls_the_registered_observer_with_its_git_dir() {
+        assert!(set_archive_commit_observer(record_observed_commit));
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "proj").unwrap();
+        fs::write(archive.root.join("observed.md"), "observed\n").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let head_before = repo.head().ok().and_then(|head| head.target());
+
+        commit_all(&repo, &config, "observed commit").unwrap();
+
+        let head_after = repo.head().unwrap().target();
+        assert_ne!(head_before, head_after, "the commit must advance HEAD");
+        let git_dir = repo.path().canonicalize().unwrap();
+        let observed = OBSERVED_COMMIT_GIT_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|dir| dir.canonicalize().ok())
+            .collect::<Vec<_>>();
+        assert!(
+            observed.contains(&git_dir),
+            "the observer must receive {} after the commit, got {observed:?}",
+            git_dir.display()
+        );
+    }
+
     /// A failed publication stops at the failing rename and removes every
     /// temp file it still owns.
     #[test]
