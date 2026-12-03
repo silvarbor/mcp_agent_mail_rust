@@ -9216,6 +9216,7 @@ where
     // commit path and outside the archive fence; it can never turn an
     // already-committed operation into a retryable failure (br-0i0g4).
     note_archive_commit_for_index_sync(repo.path());
+    notify_archive_commit_observer(repo.path());
     Ok(())
 }
 fn commit_paths_lockfree(
@@ -15980,6 +15981,22 @@ thread_local! {
     static ARCHIVE_INDEX_SYNC_INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static ARCHIVE_INDEX_SYNC_AFTER_LOCK_TEST_HOOK:
         std::cell::RefCell<Option<ArchiveIndexSyncAfterLockTestHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called with the archive's Git directory after each archive commit. It runs
+/// on the commit path, so it must return quickly and never fail the commit.
+static ARCHIVE_COMMIT_OBSERVER: OnceLock<fn(&Path)> = OnceLock::new();
+
+/// Register the function every archive commit calls with the archive's Git
+/// directory. The first registration stands; a later one returns `false`.
+pub fn set_archive_commit_observer(observer: fn(&Path)) -> bool {
+    ARCHIVE_COMMIT_OBSERVER.set(observer).is_ok()
+}
+
+fn notify_archive_commit_observer(git_dir: &Path) {
+    if let Some(observer) = ARCHIVE_COMMIT_OBSERVER.get() {
+        observer(git_dir);
+    }
 }
 
 /// Mark `git_dir`'s shared index as behind HEAD and wake the sync worker.

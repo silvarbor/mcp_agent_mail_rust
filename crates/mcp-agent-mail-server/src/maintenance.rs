@@ -34,6 +34,9 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static WORKER: std::sync::LazyLock<Mutex<Option<std::thread::JoinHandle<()>>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 static MAINTENANCE_LOCK_QUARANTINE_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Set when an archive commit leaves more loose objects than
+/// `LOOSE_OBJECTS_CRITICAL_AT`; the worker then runs its next pass at once.
+static PACK_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 const STARTUP_DELAY_SECS: u64 = 15;
 const MIN_INTERVAL_SECS: u64 = 60;
@@ -254,11 +257,30 @@ struct PackFileSummary {
     newest_age_secs: Option<u64>,
 }
 
+/// Whether a loose-object count calls for a pass before the scheduled one.
+const fn loose_objects_need_pack(count: Option<u64>) -> bool {
+    matches!(count, Some(count) if count > LOOSE_OBJECTS_CRITICAL_AT)
+}
+
+/// Archive commit observer: request an immediate pass once a commit leaves
+/// the archive with more loose objects than `LOOSE_OBJECTS_CRITICAL_AT`, so a
+/// burst of sends cannot pile them up until the next scheduled pass.
+fn note_archive_commit(git_dir: &Path) {
+    if PACK_REQUESTED.load(Ordering::Acquire) {
+        return;
+    }
+    if loose_objects_need_pack(count_loose_objects(git_dir)) {
+        PACK_REQUESTED.store(true, Ordering::Release);
+    }
+}
+
 pub fn start(config: &Config) {
     if !config.archive_maintenance_enabled {
         debug!("archive maintenance worker disabled via AM_ARCHIVE_MAINTENANCE_DISABLED");
         return;
     }
+    // A second start finds the observer already registered.
+    let _ = mcp_agent_mail_storage::set_archive_commit_observer(note_archive_commit);
 
     let mut worker = WORKER
         .lock()
@@ -330,6 +352,7 @@ fn maintenance_loop(config: &Config) {
     }
 
     // Run once immediately after startup delay.
+    PACK_REQUESTED.store(false, Ordering::Release);
     let git_dir = resolve_archive_git_dir(config);
     if let Some(ref dir) = git_dir {
         let report = run_maintenance(dir);
@@ -339,12 +362,15 @@ fn maintenance_loop(config: &Config) {
             "archive maintenance: could not locate archive .git directory; will retry next cycle"
         );
     }
+    let mut last_pass = Instant::now();
 
     loop {
-        if !sleep_interruptible(interval) {
+        if !sleep_until_pass_due(interval, last_pass) {
             info!("archive maintenance worker shutting down");
             return;
         }
+        PACK_REQUESTED.store(false, Ordering::Release);
+        last_pass = Instant::now();
 
         let git_dir = resolve_archive_git_dir(config);
         if let Some(ref dir) = git_dir {
@@ -352,6 +378,26 @@ fn maintenance_loop(config: &Config) {
             log_report(&report, dir);
         }
     }
+}
+
+/// Sleep until the scheduled pass is due or a commit requested one, keeping
+/// at least `MIN_INTERVAL_SECS` after the previous pass so a pile that packing
+/// cannot shrink never runs Git back to back. `false` means shutdown.
+fn sleep_until_pass_due(interval: Duration, last_pass: Instant) -> bool {
+    let floor = Duration::from_secs(MIN_INTERVAL_SECS);
+    let mut remaining = interval;
+    while !remaining.is_zero() {
+        if SHUTDOWN.load(Ordering::Acquire) {
+            return false;
+        }
+        if PACK_REQUESTED.load(Ordering::Acquire) && last_pass.elapsed() >= floor {
+            break;
+        }
+        let chunk = remaining.min(Duration::from_secs(1));
+        std::thread::sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+    !SHUTDOWN.load(Ordering::Acquire)
 }
 
 fn sleep_interruptible(duration: Duration) -> bool {
@@ -1451,6 +1497,12 @@ fn run_maintenance_once(git_dir: &Path) -> MaintenanceReport {
         .map(mark_maintenance_evidence_completed)
         .and_then(Result::err);
 
+    if output.as_ref().is_ok_and(|output| output.status.success())
+        && let Err(error) = prune_packed_loose_objects(git_dir)
+    {
+        notes.push(format!("git prune-packed failed: {error}"));
+    }
+
     let loose_after = count_loose_objects(git_dir);
     let pack_after = count_pack_files(git_dir);
     let disk_after = measure_objects_disk_usage(git_dir);
@@ -1562,6 +1614,27 @@ fn log_report(report: &MaintenanceReport, git_dir: &Path) {
             notes = report.notes.join("; "),
             "archive maintenance failed"
         );
+    }
+}
+
+/// Remove the loose objects that a pack now holds. Git's loose-objects task
+/// removes them only at its next run, so without this step each pass leaves
+/// the objects it just packed on disk until the pass after it.
+fn prune_packed_loose_objects(git_dir: &Path) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["prune-packed", "--quiet"])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "exit {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
     }
 }
 
@@ -2505,5 +2578,67 @@ mod tests {
                 .any(|note| note.contains("PID evidence")),
             "the report must disclose that no durable PID evidence exists: {report:?}"
         );
+    }
+
+    #[test]
+    fn loose_objects_need_pack_only_above_the_critical_count() {
+        assert!(!loose_objects_need_pack(None));
+        assert!(!loose_objects_need_pack(Some(0)));
+        assert!(!loose_objects_need_pack(Some(LOOSE_OBJECTS_CRITICAL_AT)));
+        assert!(loose_objects_need_pack(Some(LOOSE_OBJECTS_CRITICAL_AT + 1)));
+    }
+
+    #[test]
+    fn requested_pass_ends_the_sleep_once_the_floor_has_passed() {
+        SHUTDOWN.store(false, Ordering::Release);
+        PACK_REQUESTED.store(true, Ordering::Release);
+        let last_pass = Instant::now()
+            .checked_sub(Duration::from_secs(MIN_INTERVAL_SECS + 1))
+            .expect("monotonic clock reaches back past the floor");
+        let started = Instant::now();
+        assert!(sleep_until_pass_due(Duration::from_secs(3600), last_pass));
+        PACK_REQUESTED.store(false, Ordering::Release);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a requested pass must not wait out the scheduled interval"
+        );
+    }
+
+    #[test]
+    fn maintenance_pass_removes_the_loose_objects_it_packed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive_root = tmp.path().join("archive");
+        let init = Command::new("git")
+            .args(["init", "--quiet", &archive_root.display().to_string()])
+            .output()
+            .expect("spawn git init");
+        assert!(init.status.success(), "git init failed: {init:?}");
+        let git_dir = archive_root.join(".git");
+        for index in 0..25 {
+            let blob = archive_root.join(format!("message-{index}.md"));
+            fs::write(&blob, format!("message body {index}\n")).unwrap();
+            let written = Command::new("git")
+                .arg("--git-dir")
+                .arg(&git_dir)
+                .args(["hash-object", "-w"])
+                .arg(&blob)
+                .output()
+                .expect("spawn git hash-object");
+            assert!(
+                written.status.success(),
+                "git hash-object failed: {written:?}"
+            );
+        }
+        assert_eq!(count_loose_objects(&git_dir), Some(25));
+
+        SHUTDOWN.store(false, Ordering::Release);
+        let report = run_maintenance(&git_dir);
+        assert!(report.success, "maintenance pass failed: {report:?}");
+        assert_eq!(
+            report.loose_after,
+            Some(0),
+            "the pass must remove the loose objects it packed: {report:?}"
+        );
+        assert!(report.pack_count_after.is_some_and(|count| count > 0));
     }
 }
