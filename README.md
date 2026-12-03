@@ -97,6 +97,24 @@ Publish from a clean, qualified commit with a fork-specific tag. Record the full
 commit ID, tag, dependency lockfile, binary hashes and validation results in the
 installation manifest. Verify installed binary hashes against that manifest.
 
+### Deploying a fork build
+
+The live service and the `am` command on `PATH` both run the build the
+`current` link names, so moving the link switches every agent's `am` at once.
+A new `am` must never run against the store while the old server still owns
+it: its startup checks can quarantine the store the old server is writing.
+
+1. Install the build in its own directory beside `current`, and check its
+   hashes against its manifest.
+2. On a private copy of the live store family, start the new build as a test
+   instance with its own port, storage root and an empty configuration
+   directory. Its log must show no quarantine and no reconstruction from the
+   archive: a reconstruction loses every read and acknowledgement mark,
+   because the archive holds none.
+3. Stop the live server, move `current` to the new build, then start the
+   server, with no step between.
+4. Keep the previous build's directory until the new one has served for a day.
+
 <div align="center">
   <img src="docs/assets/am_illustration.webp" alt="MCP Agent Mail - A mail-like coordination layer for AI coding agents">
 </div>
