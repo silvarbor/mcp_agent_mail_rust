@@ -124,7 +124,9 @@ Merge upstream in when one of its changes brings a benefit, as one fixed upstrea
 
 Every session and the live service share one volume, `/System/Volumes/Data`.
 
-- Before a build, a seed, a copy or a test run, estimate what it writes and check `df -h /System/Volumes/Data`. Start it only when at least 50 GB stay free after it.
+- Before a build, a seed, a copy or a test run, estimate what it writes and read the free space as macOS counts it, available for important use, which includes purgeable space and which `df` leaves out:
+  `osascript -l JavaScript -e 'ObjC.import("Foundation"); var u=$.NSURL.fileURLWithPath("/System/Volumes/Data"); var v=Ref(); u.getResourceValueForKeyError(v,$.NSURLVolumeAvailableCapacityForImportantUsageKey,null); (ObjC.unwrap(v[0])/1e9).toFixed(1)'`.
+  Start it only when at least 50 GB stay free after it.
 - Keep a test store small: a few hundred messages, and extrapolate from there. An archive takes about 0.7 MB of Git data for each message to 20 recipients.
 - Remove your own test stores, scratch copies and build outputs only with `trash` (`/usr/bin/trash`), never with `rm`, `cargo clean` or any other permanent delete.
 - The Trash stays on this volume; its space returns only when the Trash is emptied.
