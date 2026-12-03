@@ -11212,7 +11212,7 @@ fn sqlite_canonical_file_check_proving_orphans(
 /// the inspected family itself. It therefore runs on a private staged copy:
 /// canonical SQLite must report exactly the same page set on that copy, and
 /// the copy's bytes are what the proof reads.
-fn prove_never_written_on_private_copy(
+pub fn prove_never_written_on_private_copy(
     path: &Path,
     kind: integrity::CheckKind,
     pages: &[u32],

@@ -34516,10 +34516,14 @@ fn doctor_classify_canonical_pragma_check(
     kind: mcp_agent_mail_db::CheckKind,
     result: CliResult<Vec<mcp_agent_mail_db::sqlmodel_core::Row>>,
     conn: &mcp_agent_mail_db::CanonicalDbConn,
+    resolved: &Path,
 ) -> CanonicalProbeAuthority {
     match result {
         Ok(rows) => {
             let details = mcp_agent_mail_db::integrity::extract_check_details(&rows, kind);
+            if doctor_never_used_pages_proven_never_written(resolved, kind, &details) {
+                return CanonicalProbeAuthority::Pass;
+            }
             if mcp_agent_mail_db::integrity::details_indicate_ok(&details)
                 || mcp_agent_mail_db::integrity::integrity_details_are_suspect(&details)
                 // GH#293: `row N missing from index <nocase index>` with no
@@ -34552,6 +34556,52 @@ fn doctor_classify_canonical_pragma_check(
             }
         }
         Err(error) => doctor_classify_canonical_probe_error(&error.to_string(), &kind.to_string()),
+    }
+}
+
+/// GH#291: whether a check result that complains about never-used pages, and
+/// about nothing else, names only pages proven never written.
+///
+/// The row-count rule of `integrity_details_are_suspect` admits at most
+/// `BENIGN_UNUSED_PAGE_ROW_LIMIT` such rows, because stranded b-tree content
+/// shares the row text. A file extended by a block of pages that nothing ever
+/// wrote reports more, and every table in it is intact. The server's own check
+/// accepts such a set at any size once the bytes prove it
+/// (`sqlite_canonical_file_check_proving_orphans`); the doctor's cross-check
+/// applies the same proof before it confirms corruption, so it never rebuilds
+/// a mailbox, and drops its read and acknowledgement state, over leaked
+/// space. The proof stages its own private copy of `resolved` and requires
+/// canonical SQLite to report the same page set there.
+fn doctor_never_used_pages_proven_never_written(
+    resolved: &Path,
+    kind: mcp_agent_mail_db::CheckKind,
+    details: &[String],
+) -> bool {
+    let Some(pages) = mcp_agent_mail_db::never_written_pages::never_used_page_numbers(details)
+    else {
+        return false;
+    };
+    match mcp_agent_mail_db::pool::prove_never_written_on_private_copy(resolved, kind, &pages) {
+        Ok(orphans) => {
+            tracing::info!(
+                path = %resolved.display(),
+                check = %kind,
+                pages = orphans.page_count(),
+                "doctor: never-used pages proven never written; not corruption (GH#291)"
+            );
+            true
+        }
+        Err(refusal) => {
+            tracing::warn!(
+                path = %resolved.display(),
+                check = %kind,
+                never_used_rows = pages.len(),
+                refusal = %refusal,
+                "doctor: never-used pages could not be proven never written; applying the \
+                 row-count rule (GH#247)"
+            );
+            false
+        }
     }
 }
 
@@ -34667,7 +34717,7 @@ fn doctor_canonical_double_probe(resolved: &Path) -> DoctorCanonicalCrossCheck {
         );
         let authority = doctor_demote_logical_export_corruption(
             logical_export,
-            doctor_classify_canonical_pragma_check(kind, rows, conn),
+            doctor_classify_canonical_pragma_check(kind, rows, conn, resolved),
         );
         if let Some(verdict) = doctor_fold_probe_authority(authority, &mut inconclusive_reason) {
             return verdict;
@@ -67986,6 +68036,54 @@ startup_timeout_sec = 42
                 );
             }
             other => panic!("a genuinely malformed B-tree must confirm corruption, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn doctor_canonical_double_probe_passes_never_written_pages_past_the_row_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("leaked.sqlite3");
+        seed_project_only_db(&db_path, "leaked", "/leaked");
+        let extra = u32::try_from(mcp_agent_mail_db::integrity::BENIGN_UNUSED_PAGE_ROW_LIMIT)
+            .expect("row limit fits")
+            * 4;
+        append_zero_pages_to_db_file(&db_path, extra);
+
+        assert_eq!(
+            doctor_canonical_double_probe(&db_path),
+            DoctorCanonicalCrossCheck::Healthy,
+            "{extra} zero-filled pages nothing references are leaked space, not corruption"
+        );
+    }
+
+    #[test]
+    fn doctor_canonical_double_probe_confirms_unused_pages_that_hold_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("written.sqlite3");
+        seed_project_only_db(&db_path, "written", "/written");
+        let extra = u32::try_from(mcp_agent_mail_db::integrity::BENIGN_UNUSED_PAGE_ROW_LIMIT)
+            .expect("row limit fits")
+            * 4;
+        let (first, _) = append_zero_pages_to_db_file(&db_path, extra);
+        let page_size = u64::from(db_file_page_size(&db_path));
+        {
+            use std::io::{Seek as _, SeekFrom, Write as _};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&db_path)
+                .expect("open fixture");
+            file.seek(SeekFrom::Start(u64::from(first - 1) * page_size))
+                .expect("seek first appended page");
+            file.write_all(&[0x0d])
+                .expect("write a b-tree page-type byte");
+            file.sync_all().expect("sync fixture");
+        }
+
+        match doctor_canonical_double_probe(&db_path) {
+            DoctorCanonicalCrossCheck::ConfirmsCorruption(_) => {}
+            other => panic!(
+                "unused pages past the row limit that hold bytes must still confirm corruption, got: {other:?}"
+            ),
         }
     }
 
@@ -106634,6 +106732,42 @@ fn seed_project_only_db(db_path: &Path, slug: &str, human_key: &str) {
         conn.execute_raw("PRAGMA wal_checkpoint(TRUNCATE)")
             .expect("checkpoint project-only canonical db");
     }
+}
+
+/// Page size recorded in a database file's header.
+#[cfg(test)]
+fn db_file_page_size(db_path: &Path) -> u32 {
+    let header = std::fs::read(db_path).expect("read fixture header");
+    match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65_536,
+        raw => u32::from(raw),
+    }
+}
+
+/// GH#291's shape: extend a database file by `extra` zero-filled pages that no
+/// b-tree and no freelist links in, and raise the header's page count to
+/// match, as an engine that extended the file would leave it. Returns the
+/// first and the last appended page number.
+#[cfg(test)]
+fn append_zero_pages_to_db_file(db_path: &Path, extra: u32) -> (u32, u32) {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let page_size = db_file_page_size(db_path);
+    let before = u32::try_from(
+        std::fs::metadata(db_path).expect("fixture metadata").len() / u64::from(page_size),
+    )
+    .expect("page count fits");
+    let after = before + extra;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(db_path)
+        .expect("open fixture");
+    file.set_len(u64::from(after) * u64::from(page_size))
+        .expect("extend fixture");
+    file.seek(SeekFrom::Start(28)).expect("seek page count");
+    file.write_all(&after.to_be_bytes())
+        .expect("write page count");
+    file.sync_all().expect("sync fixture");
+    (before + 1, after)
 }
 
 /// br-bvq1x.1.3 (A3): seed a real, multi-page SQLite database and then corrupt
